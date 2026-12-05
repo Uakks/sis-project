@@ -1,10 +1,9 @@
 package analyzer
 
 import (
+	"context"
 	"errors"
-	"strings"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/Uakks/sis-project/internal/task"
 )
@@ -15,18 +14,31 @@ type Analyzer interface {
 	Analyze(password string) (task.Result, error)
 }
 
+// ContextAnalyzer allows the service to interrupt analysis in progress.
+type ContextAnalyzer interface {
+	Analyzer
+	AnalyzeContext(ctx context.Context, password string) (task.Result, error)
+}
+
 // PasswordAnalyzer applies a simple five-rule educational scoring model.
 // The score is not an estimate of real-world password security.
 type PasswordAnalyzer struct{}
 
-func (PasswordAnalyzer) Analyze(password string) (task.Result, error) {
-	if strings.TrimSpace(password) == "" {
-		return task.Result{}, errors.New("password cannot be empty or whitespace-only")
-	}
+func (a PasswordAnalyzer) Analyze(password string) (task.Result, error) {
+	return a.AnalyzeContext(context.Background(), password)
+}
 
-	result := task.Result{Length: utf8.RuneCountInString(password)}
-
+func (PasswordAnalyzer) AnalyzeContext(ctx context.Context, password string) (task.Result, error) {
+	var result task.Result
+	hasNonSpace := false
 	for _, char := range password {
+		if err := ctx.Err(); err != nil {
+			return task.Result{}, err
+		}
+		result.Length++
+		if !hasNonSpace && !unicode.IsSpace(char) {
+			hasNonSpace = true
+		}
 		switch {
 		case unicode.IsUpper(char):
 			result.HasUpper = true
@@ -37,6 +49,12 @@ func (PasswordAnalyzer) Analyze(password string) (task.Result, error) {
 		case unicode.IsPunct(char) || unicode.IsSymbol(char):
 			result.HasSpecial = true
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return task.Result{}, err
+	}
+	if !hasNonSpace {
+		return task.Result{}, errors.New("password cannot be empty or whitespace-only")
 	}
 
 	if result.Length >= 8 {

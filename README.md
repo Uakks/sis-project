@@ -1,155 +1,95 @@
-# Password Strength Analyzer — SIS Checkpoint 2
+# Password Strength Analyzer — SIS Checkpoint 3
 
-Go application for **Golang Application Development, SIS Checkpoint 2: Concurrent Processing**. This extends the Checkpoint 1 project: tasks still contain passwords, the analyzer still calculates their character statistics and educational strength rating, and tasks are still held in memory. Checkpoint 2 adds a bounded queue, a reusable worker pool, thread-safe task storage, and controlled shutdown.
+This Go application analyzes sample passwords asynchronously through an HTTP API. It uses the Checkpoint 1 analyzer and in-memory task store and the Checkpoint 2 worker pool and bounded queue. Use invented sample passwords. The service retains submitted strings in memory, and the five-rule score is for the course exercise.
 
-> **Safety:** This is a course demonstration, not a production password checker. It retains submitted password strings in memory until the service exits, so **use invented sample passwords only**. Do not log or send real credentials. The 0–5 scoring system is a simple teaching exercise, not a real security estimate.
+## Build and run
 
-## Requirements
-
-- Go **1.27**, as specified by the course
-- No third-party dependencies
-- No database, HTTP server, or external queue
-
-The module path in `go.mod` is `password-strength-analyzer`. All imports use that module path. If you change it to your GitHub path, update the imports too.
-
-## Project structure
-
-```text
-password-strength-analyzer/
-├── go.mod
-├── main.go
-├── README.md
-├── .gitignore
-└── internal/
-    ├── task/
-    │   ├── task.go
-    │   └── task_test.go
-    ├── analyzer/
-    │   ├── analyzer.go
-    │   └── analyzer_test.go
-    └── service/
-        ├── service.go
-        ├── service_test.go
-        ├── worker.go
-        └── worker_test.go
-```
-
-## Domain logic (preserved from Checkpoint 1)
-
-Each `Task` has an integer ID, password input, status, optional `Result`, and optional error message. IDs increase within one in-memory `Service` instance. The analyzer awards one point for each rule:
-
-1. Password length is at least 8 Unicode characters.
-2. Has at least one uppercase letter.
-3. Has at least one lowercase letter.
-4. Has at least one digit.
-5. Has at least one punctuation or symbol character.
-
-Scores `0–2` are **Weak**, `3–4` are **Medium**, and `5` is **Strong**. Empty/whitespace-only inputs are rejected with errors.
-
-## Concurrent architecture
-
-```text
-main goroutine
-  CreateTask(password) ──> map[int]*Task (protected by sync.RWMutex)
-  SubmitTask(id) ────────> buffered chan int (capacity 10)
-                                    │
-                               ┌────┴────┐
-                               ▼         ▼
-                            Worker 1  Worker 2
-                               │         │
-                          Analyze()  Analyze()    (overlap is allowed)
-                               │         │
-                               └────┬────┘
-                                    ▼
-                             task results and states
-                             (protected by sync.RWMutex)
-```
-
-`main.go` starts **2 workers** with a **queue capacity of 10**. Worker count and capacity are configurable via `s.Start(workers, queueCapacity)`; the number of workers must be at least 2 and capacity must be positive.
-
-- Workers are **fixed and reusable**, not one goroutine per task.
-- The **buffered channel** stores task IDs awaiting processing.
-- `SubmitTask` is **non-blocking**: if the channel is full, it returns `ErrQueueFull`. The rejected task **stays Pending**; the queue does not grow and no additional goroutine is created.
-- The service holds `s.mu` across the submission state check, channel send, and status update. This prevents duplicate submission and races with shutdown closing the channel.
-- A worker transitions `Queued → Processing` under the mutex, releases it while calling `Analyze`, then locks again to write `Result`, `Error`, and final status.
-- `GetTask` takes `RLock` and returns an independent copy of the task and result, avoiding external mutation or races.
-- Different workers may complete tasks out of order. Tests never assume a fixed completion order.
-
-## Task lifecycle
-
-```text
-CreateTask                  SubmitTask                 Worker
-   │                            │                        │
-   ▼                            ▼                        ▼
-Pending ────────────────> Queued ────────────────> Processing
-                                                        │
-                                           ┌────────────┴───────────┐
-                                           ▼                        ▼
-                                        Completed                 Failed
-                                        (has result)              (has error)
-```
-
-Only **Pending** tasks can be submitted. Attempts to submit a `Queued`, `Processing`, `Completed`, or `Failed` task return `ErrInvalidState`. Once a task is accepted, the worker processes it only once. A failed analysis is recorded with `Failed` status; automatic retries are not implemented.
-
-For compatibility with Checkpoint 1, `ProcessTask(id)` still runs synchronously **before** workers are started; after `Start`, it returns `ErrAsyncOnly`. The concurrent Checkpoint 2 path is `SubmitTask(id)`.
-
-## Startup and shutdown
-
-`Start(2, 10)` starts two worker goroutines (once per service). `Stop()`:
-
-1. Acquires the same mutex used by `SubmitTask`.
-2. Marks the service stopped, rejecting new task creation, submissions, and restarts.
-3. Closes the queue **once** (only the service closes it).
-4. Lets workers drain every previously accepted task via `for id := range queue`.
-5. Uses `sync.WaitGroup.Wait()` to wait for **all** worker goroutines to exit.
-
-Repeated or concurrent calls to `Stop()` are safe. No task accepted into the queue is silently discarded by normal shutdown. `Stop` waits for running analysis to finish; cancellation/timeouts are intentionally outside Checkpoint 2.
-
-## Running
-
-From the project root:
+Use Go 1.27.1 or newer. The application has no third-party dependencies.
 
 ```bash
-go version
-go run .
+go build -o sis .
+./sis
 ```
 
-`main.go` creates fictional sample passwords, submits them, calls `Stop()` to finish accepted jobs, then prints IDs, statuses, scores and strengths (never raw passwords).
+You can also run `go run .` from the repository root. The server listens on `127.0.0.1:8080` by default. Pass `-addr` to use a different address, for example `./sis -addr 127.0.0.1:8081`.
 
-## Testing
+## HTTP API
+
+### Submit a task with `POST /tasks`
+
+Send a JSON object with a nonblank `password` string.
 
 ```bash
-gofmt -l .          # should show no filenames
-go vet ./...        # should succeed
-go test ./...       # should pass
-go test -race ./... # must report no data races
+curl -i -X POST http://127.0.0.1:8080/tasks \
+  -H 'Content-Type: application/json' \
+  -d '{"password":"Example123!"}'
 ```
 
-For more detailed output:
+The server returns `202 Accepted` and a `Location: /tasks/1` header with the task URL. The ID depends on how many tasks have been accepted since the process started.
+
+```json
+{"id":1,"status":"queued"}
+```
+
+### Read a task with `GET /tasks/{id}`
 
 ```bash
-go test -v ./...
+curl -i http://127.0.0.1:8080/tasks/1
 ```
 
-Tests cover the nine Checkpoint 1 cases and the Checkpoint 2 requirements: worker startup, successful submission, multi-task processing and distinct results, actual overlap of two analyses, status transitions, duplicate rejection, bounded/full queue, concurrent map access, shutdown drain and worker termination, rejection after shutdown, and concurrent `SubmitTask`/`Stop` safety. The overlap test uses blocking test-controlled channels, **not `time.Sleep`**; a timeout exists only to fail if progress stops.
+An existing task returns `200 OK`. While the task is `queued` or `processing`, the response contains its ID and status. A `completed` task includes the analysis result.
 
-## Files and responsibilities
+```json
+{
+  "id": 1,
+  "status": "completed",
+  "result": {
+    "score": 5,
+    "strength": "Strong",
+    "length": 11,
+    "has_upper": true,
+    "has_lower": true,
+    "has_digit": true,
+    "has_special": true
+  }
+}
+```
 
-| File | Responsibility |
+A `failed` task includes an `error` field. Task responses omit the original password. The analyzer awards one point each for a length of at least eight Unicode characters, an uppercase letter, a lowercase letter, a digit, and a punctuation or symbol character. Scores of 0–2 are Weak, 3–4 are Medium, and 5 is Strong.
+
+| HTTP status | When it is returned |
 | --- | --- |
-| `internal/task/task.go` | Task, status, result domain types |
-| `internal/analyzer/analyzer.go` | Analyzer interface and five-rule scoring algorithm |
-| `internal/service/service.go` | Task creation/retrieval, synchronization, synchronous compatibility method |
-| `internal/service/worker.go` | Worker pool, bounded queue, submission, safe shutdown |
-| `internal/**/**/*_test.go` | Automated tests |
-| `main.go` | Runnable Checkpoint 2 demo |
+| `400 Bad Request` | Invalid input, malformed JSON, or an invalid task ID |
+| `404 Not Found` | No task has the requested ID |
+| `408 Request Timeout` | The submission context ended before acceptance and the server can still reply |
+| `413 Request Entity Too Large` | The request body exceeds 64 KiB |
+| `503 Service Unavailable` | The queue is full or the worker pool is unavailable |
 
-## Key points for the individual defense
+Errors from these endpoints include a JSON message such as `{"error":"task queue is full"}`.
 
-- **Why use channels?** A buffered channel is a bounded queue that communicates task IDs to reusable worker goroutines.
-- **Why use `RWMutex`?** Concurrent map access and task status/result mutation must be synchronized. `RLock` allows concurrent task snapshots.
-- **Why release the lock during analysis?** Workers can perform independent analyses simultaneously; task retrieval is not blocked by a long analysis.
-- **How are duplicates prevented?** The task state check and queue submission occur under a single lock; only Pending tasks may enter the queue.
-- **What happens when the queue is full?** `ErrQueueFull` is returned immediately; the task remains Pending.
-- **How do workers stop?** `Stop` closes the queue once after submissions are disabled; workers drain the channel and exit; `WaitGroup` joins them.
-- **What can go wrong without synchronization?** Data races, corrupted map accesses, duplicate processing, or a panic when sending to a closed channel.
+## Worker pool and task lifecycle
+
+The server starts two reusable workers with a queue capacity of ten waiting tasks. The POST handler validates the input and asks the service to assign an ID, store the task, and enqueue it as one operation. A full queue causes immediate rejection without storing a task. The handler returns the queued snapshot as soon as the service accepts it.
+
+Workers take IDs from the queue, set their tasks to `processing`, and run analysis outside the service lock. They then store the result or error and set each task to `completed` or `failed`. The service synchronizes task and queue updates. GET reads a snapshot, so each response reflects one consistent state even when workers and other requests are active.
+
+The earlier service methods remain available to Go callers. `CreateTask` stores a `pending` task, `SubmitTask` enqueues it, and a full queue leaves that separately created task pending. `ProcessTask` supports synchronous processing before the pool starts.
+
+## Cancellation and shutdown
+
+The POST handler passes its request context to the submission operation. Once accepted, the task runs under a worker-owned context and can finish after the client disconnects. Each worker gives an analysis five seconds from the start of processing. A canceled or timed-out analysis becomes `failed` with an error and no result.
+
+Press Ctrl+C or send SIGTERM to shut down. The service first stops accepting new tasks and closes the queue. The HTTP server finishes in-flight requests while workers drain accepted tasks. The application waits for the HTTP server and workers within a shared ten-second deadline. If the deadline expires, it reports the timeout, closes any remaining HTTP connections, and cancels worker processing.
+
+## Verify
+
+Run these commands from the repository root. `gofmt -l .` should print no filenames.
+
+```bash
+gofmt -l .
+go vet ./...
+go test ./...
+go test -race ./...
+```
+
+The tests cover the analyzer, task lifecycle, asynchronous HTTP requests, concurrent access, full queues, cancellation, timeouts, and graceful shutdown.

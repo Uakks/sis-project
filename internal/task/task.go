@@ -24,11 +24,11 @@ type Task struct {
 
 // Result contains the deterministic output of password analysis.
 type Result struct {
-	Score      int
-	Strength   string
-	Length     int
-	HasUpper   bool
-	HasLower   bool
-	HasDigit   bool
-	HasSpecial bool
+	Score      int    `json:"score"`
+	Strength   string `json:"strength"`
+	Length     int    `json:"length"`
+	HasUpper   bool   `json:"has_upper"`
+	HasLower   bool   `json:"has_lower"`
+	HasDigit   bool   `json:"has_digit"`
+	HasSpecial bool   `json:"has_special"`
 }

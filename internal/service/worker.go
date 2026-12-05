@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/Uakks/sis-project/internal/task"
@@ -30,10 +31,12 @@ func (s *Service) Start(workers, queueCapacity int) error {
 	}
 
 	s.queue = make(chan int, queueCapacity)
+	workerContext, cancel := context.WithCancel(context.Background())
+	s.cancelWorkers = cancel
 	s.started = true
 	s.wg.Add(workers)
 	for i := 0; i < workers; i++ {
-		go s.worker()
+		go s.worker(workerContext)
 	}
 	return nil
 }
@@ -60,9 +63,13 @@ func (s *Service) SubmitTask(id int) error {
 	if stored.Status != task.Pending {
 		return fmt.Errorf("task %d is %s: %w", id, stored.Status, ErrInvalidState)
 	}
+	return s.enqueue(stored)
+}
 
+// enqueue updates the state of an accepted task while the caller holds mu.
+func (s *Service) enqueue(stored *task.Task) error {
 	select {
-	case s.queue <- id:
+	case s.queue <- stored.ID:
 		stored.Status = task.Queued
 		return nil
 	default:
@@ -71,27 +78,60 @@ func (s *Service) SubmitTask(id int) error {
 }
 
 // worker stays alive until the queue is closed and all queued IDs are read.
-func (s *Service) worker() {
+func (s *Service) worker(ctx context.Context) {
 	defer s.wg.Done()
 	for id := range s.queue {
-		// A failing analyzer records Failed on its task. An error here does not
-		// prevent the worker from handling the next task.
-		_ = s.process(id, task.Queued, false)
+		analysisContext, cancel := context.WithTimeout(ctx, s.analysisTimeout)
+		// process records any analysis error on the task before we move on.
+		_ = s.process(analysisContext, id, task.Queued, false)
+		cancel()
 	}
 }
 
-// Stop is safe to call concurrently and more than once. Closing the queue
-// prevents new submissions; ranging workers drain already accepted tasks.
-// It waits until every worker exits before returning.
-func (s *Service) Stop() {
+// BeginShutdown stops admissions and lets workers drain accepted tasks.
+func (s *Service) BeginShutdown() {
 	s.mu.Lock()
-	if !s.stopped {
-		s.stopped = true
-		if s.started {
-			close(s.queue)
-		}
+	defer s.mu.Unlock()
+	if s.stopped {
+		return
 	}
-	s.mu.Unlock()
+	s.stopped = true
+	if !s.started {
+		close(s.workersDone)
+		return
+	}
 
-	s.wg.Wait()
+	close(s.queue)
+	go func() {
+		s.wg.Wait()
+		s.cancelWorkers()
+		close(s.workersDone)
+	}()
+}
+
+// Shutdown waits for workers to exit. If ctx ends first, it cancels analysis
+// and returns the context error. A later call can wait for workers to finish.
+func (s *Service) Shutdown(ctx context.Context) error {
+	s.BeginShutdown()
+	select {
+	case <-s.workersDone:
+		return nil
+	case <-ctx.Done():
+	}
+
+	// Prefer a finished shutdown if the deadline and completion race.
+	select {
+	case <-s.workersDone:
+		return nil
+	default:
+	}
+	if s.cancelWorkers != nil {
+		s.cancelWorkers()
+	}
+	return ctx.Err()
+}
+
+// Stop waits for all accepted tasks and workers, as in Checkpoint 2.
+func (s *Service) Stop() {
+	_ = s.Shutdown(context.Background())
 }

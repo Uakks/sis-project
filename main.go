@@ -1,52 +1,82 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"flag"
 	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/Uakks/sis-project/internal/analyzer"
+	"github.com/Uakks/sis-project/internal/httpapi"
 	"github.com/Uakks/sis-project/internal/service"
 )
 
 func main() {
-	s := service.NewService(analyzer.PasswordAnalyzer{})
-	if err := s.Start(2, 10); err != nil {
-		fmt.Println("Cannot start:", err)
-		return
+	addr := flag.String("addr", "127.0.0.1:8080", "HTTP listen address")
+	flag.Parse()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, *addr); err != nil {
+		log.Fatal(err)
 	}
+}
 
-	// Use invented sample passwords only, never real credentials.
-	passwords := []string{"hello", "Hello123", "Hello123!", "ABCDE123!"}
-	var ids []int
-
-	for _, password := range passwords {
-		created, err := s.CreateTask(password)
-		if err != nil {
-			fmt.Println("Create failed:", err)
-			continue
-		}
-		if err := s.SubmitTask(created.ID); err != nil {
-			fmt.Printf("Submit task %d failed: %v\n", created.ID, err)
-			continue
-		}
-		ids = append(ids, created.ID)
-		fmt.Printf("Submitted task %d\n", created.ID)
+func run(ctx context.Context, addr string) error {
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
 	}
+	defer listener.Close()
 
-	// Normal shutdown drains the queue and waits for all workers to finish.
-	s.Stop()
-
-	fmt.Println("\nResults:")
-	for _, id := range ids {
-		item, err := s.GetTask(id)
-		if err != nil {
-			fmt.Println(err)
-			continue
-		}
-		if item.Result == nil {
-			fmt.Printf("Task %d: %s (%s)\n", id, item.Status, item.Error)
-			continue
-		}
-		fmt.Printf("Task %d: %s, score %d/5, %s\n",
-			id, item.Status, item.Result.Score, item.Result.Strength)
+	tasks := service.NewService(analyzer.PasswordAnalyzer{})
+	if err := tasks.Start(2, 10); err != nil {
+		return fmt.Errorf("start workers: %w", err)
 	}
+	server := &http.Server{
+		Handler:           httpapi.New(tasks),
+		ReadHeaderTimeout: 3 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.Serve(listener) }()
+	log.Printf("listening on http://%s", listener.Addr())
+
+	var serveErr error
+	select {
+	case <-ctx.Done():
+	case serveErr = <-serveDone:
+	}
+	shutdownContext, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	shutdownErr := shutdown(shutdownContext, server, tasks)
+	if serveErr == nil {
+		serveErr = <-serveDone
+	}
+	if errors.Is(serveErr, http.ErrServerClosed) {
+		serveErr = nil
+	}
+	return errors.Join(serveErr, shutdownErr)
+}
+
+func shutdown(ctx context.Context, server *http.Server, tasks *service.Service) error {
+	tasks.BeginShutdown()
+	httpErr := server.Shutdown(ctx)
+	if httpErr != nil {
+		httpErr = fmt.Errorf("HTTP shutdown: %w", errors.Join(httpErr, server.Close()))
+	}
+	workerErr := tasks.Shutdown(ctx)
+	if workerErr != nil {
+		workerErr = fmt.Errorf("worker shutdown: %w", workerErr)
+	}
+	return errors.Join(httpErr, workerErr)
 }
